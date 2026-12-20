@@ -23,3 +23,44 @@ Needs the Xcode Command Line Tools (`xcode-select --install`).
 ```
 
 Your macros are stored in `~/Library/Application Support/MacroMaestro`.
+
+## AI control (v1.2)
+
+Let Claude, Cursor, Windsurf, VS Code (Copilot), Gemini CLI or Codex CLI create and run macros for you.
+
+**Easiest:** Settings > AI Assistants > turn on *Let AI apps control Macro Maestro*, then press **Connect**. It adds Macro Maestro to the config of every supported AI app found on your Mac (a `.macromaestro-backup` copy is saved next to each file it edits). Restart the AI app afterwards. If Connect fails, the same tab shows manual steps.
+
+**Manual config** (MCP stdio server):
+
+```json
+{
+  ¤mcpServers¤: {
+    ¤macro-maestro¤: {
+      ¤command¤: ¤/Applications/Macro Maestro.app/Contents/MacOS/MacroMaestro¤,
+      ¤args¤: [¤--mcp¤]
+    }
+  }
+}
+```
+
+**Command line** (for AIs that can run commands):
+
+```
+¤/Applications/Macro Maestro.app/Contents/MacOS/MacroMaestro¤ --call mm_guide '{}'
+¤/Applications/Macro Maestro.app/Contents/MacOS/MacroMaestro¤ --call mm_state '{}'
+```
+
+The *Copy prompt* button in the same tab gives an AI with terminal or computer access everything it needs.
+
+**Tools** (compact JSON, built to save tokens):
+
+| Tool | Purpose |
+|------|---------|
+| `mm_guide` | Documentation of every trigger, condition, action and token |
+| `mm_state` | Read overview, one macro, variables, log, clipboard history, status |
+| `mm_save` | Create or update macros (partial updates supported) |
+| `mm_do` | Run, enable/disable, delete, duplicate, move, pause, variables, groups, or `act` to run actions without saving |
+
+**Security:** the app listens on a Unix socket (`~/Library/Application Support/MacroMaestro/mm.sock`, mode 0600) and only accepts connections from your own user. AI control is off until you enable it.
+
+**ChatGPT and Gemini web apps** only accept internet-hosted connectors, so they cannot reach a local app. Use the Copy prompt option with a tool that can run commands, or Codex CLI / Gemini CLI.

@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         _ = Store.shared
         _ = PermState.shared
+        MMServer.shared.start()
         TriggerManager.shared.start()
         Store.shared.$paused.sink { [weak self] p in
             self?.status?.button?.image = NSImage(systemSymbolName: p ? "pause.circle" : "command.square", accessibilityDescription: "Macro Maestro")
@@ -57,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openSettings() {
         if settingsWindow == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 420),
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 600),
                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
             w.title = "Settings"
             w.isReleasedWhenClosed = false
@@ -207,6 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+MMBridge.handleCLI()
 if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "--km-test" {
     KMImporter.selfTest(CommandLine.arguments[2])
     exit(0)

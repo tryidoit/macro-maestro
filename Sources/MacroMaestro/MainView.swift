@@ -289,7 +289,7 @@ struct ActivityView: View {
 }
 
 // MARK: settings
-struct SettingsView: View {
+struct GeneralSettings: View {
     @AppStorage("notifyErrors") private var notifyErrors = true
     @AppStorage("historyLimit") private var historyLimit = 100
     @AppStorage("hideOnLaunch") private var hideOnLaunch = false
@@ -338,7 +338,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 480)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in perms.refresh() }
     }
 }
