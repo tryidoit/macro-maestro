@@ -1,0 +1,6 @@
+.build/
+dist/
+*.dmg
+*.log
+.DS_Store
+Macro Maestro.app/
