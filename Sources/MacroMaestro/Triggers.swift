@@ -25,7 +25,7 @@ final class HotKeys {
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
             let id = hk.id
             let rel = GetEventKind(event) == UInt32(kEventHotKeyReleased)
-            DispatchQueue.main.async { MainActor.assumeIsolated { HotKeys.shared.fire(id, rel) } }
+            MainActor.assumeIsolated { HotKeys.shared.fire(id, rel) }
             return noErr
         }, 2, &specs, nil, nil)
     }
@@ -151,27 +151,37 @@ final class TriggerManager {
     }
 
     // MARK: firing
-    func fireMacro(_ id: UUID, _ value: String) {
+    func fireMacro(_ id: UUID, _ value: String, queue: Bool = false) {
         let st = Store.shared
         guard let l = st.locate(id) else { return }
         let g = st.groups[l.0]
         guard g.enabled, allows(g, Sys.frontApp) else { return }
-        Engine.shared.run(g.macros[l.1], trigger: value)
+        Engine.shared.run(g.macros[l.1], trigger: value, queue: queue)
     }
 
     func fire(_ type: String, _ value: String, where match: (Trigger) -> Bool = { _ in true }) {
         let front = Sys.frontApp
         for g in Store.shared.groups where g.enabled && allows(g, front) {
             for m in g.macros where m.enabled {
-                if m.triggers.contains(where: { $0.type == type && match($0) }) { Engine.shared.run(m, trigger: value) }
+                if m.triggers.contains(where: { $0.type == type && match($0) }) { Engine.shared.run(m, trigger: value, queue: type == "system") }
             }
         }
     }
 
     // MARK: rebuild
+    /// True only while a text box or shortcut recorder in Macro Maestro has the keyboard. Being the active app
+    /// is not enough: it stays active after its window closes, and the key then typed a number elsewhere.
+    private var typingHere: Bool {
+        guard NSApp.isActive, let r = NSApp.keyWindow?.firstResponder else { return false }
+        return r is NSText || (r as? RecorderView)?.recording == true
+    }
+    private var wasTyping = false
+
     func rebuildHotkeys() {
         let hk = HotKeys.shared
-        hk.unregisterAll(); hotTargets.removeAll()
+        var targets: [String: [UUID]] = [:]
+        var adds: [(key: String, mods: Int, code: Int, release: Bool, label: String, name: String)] = []
+        defer { apply(targets, adds) }
         let st = Store.shared
         guard !st.paused else { return }
         let front = Sys.frontApp
@@ -184,17 +194,33 @@ final class TriggerManager {
                         continue
                     }
                     if !(k.0 & (Keys.cmd | Keys.ctrl | Keys.opt) != 0 || Keys.fnCodes.contains(k.1)) {
-                        if NSApp.isActive { continue }
+                        if typingHere { continue }
                         if warned.insert("bare" + m.name).inserted { st.addLog(m.name, "Hot key " + Keys.display(t.p["key"] ?? "") + " has no modifier, so it works in every app and blocks that key while macros run (use Pause to type it)", false) }
                     }
                     let id = m.id, label = Keys.display(t.p["key"] ?? "")
                     let hkey = String(k.0) + "|" + String(k.1) + "|" + (t.p["event"] ?? "")
-                    if hotTargets[hkey] != nil { hotTargets[hkey]?.append(id); continue }
-                    let ok = hk.register(mods: k.0, code: k.1, onRelease: t.p["event"] == "Released") { for i in TriggerManager.shared.hotTargets[hkey] ?? [] { TriggerManager.shared.fireMacro(i, label) } }
-                    if ok { hotTargets[hkey] = [id] }
-                    if !ok, warned.insert(label + m.name).inserted { st.addLog(m.name, "Hot key " + label + " is already in use by another macro or app", true) }
+                    if targets[hkey] != nil { targets[hkey]?.append(id); continue }
+                    targets[hkey] = [id]
+                    adds.append((hkey, k.0, k.1, t.p["event"] == "Released", label, m.name))
                 }
             }
+        }
+    }
+
+    private var registered = Set<String>()
+    private func apply(_ targets: [String: [UUID]], _ adds: [(key: String, mods: Int, code: Int, release: Bool, label: String, name: String)]) {
+        hotTargets = targets
+        let wanted = Set(targets.keys)
+        if wanted == registered { return }
+        let hk = HotKeys.shared
+        hk.unregisterAll(); registered = wanted
+        for a in adds {
+            let hkey = a.key, label = a.label
+            let ok = hk.register(mods: a.mods, code: a.code, onRelease: a.release) {
+                if NumberMenu.isOpen || ConfirmMenu.shielding { return }
+                for i in TriggerManager.shared.hotTargets[hkey] ?? [] { TriggerManager.shared.fireMacro(i, label, queue: true) }
+            }
+            if !ok, warned.insert(label + a.name).inserted { Store.shared.addLog(a.name, "Hot key " + label + " is already in use by another macro or app", true) }
         }
     }
 
@@ -279,6 +305,7 @@ final class TriggerManager {
     }
 
     private func pollClipboard() {
+        if typingHere != wasTyping { wasTyping = typingHere; rebuildHotkeys() }
         let pb = NSPasteboard.general
         let n = pb.changeCount
         guard n != lastClip else { return }
@@ -367,6 +394,7 @@ final class TriggerManager {
     func retryTap() { if tap == nil && !typedList.isEmpty { setTap(true) } }
 
     func typed(_ s: String, _ code: Int, _ flags: Int) {
+        if NumberMenu.isOpen || ConfirmMenu.isOpen { buffer = String(); return }
         if flags & (Keys.cmd | Keys.ctrl) != 0 { buffer = ""; return }
         switch code {
         case 51: if !buffer.isEmpty { buffer.removeLast() }; return

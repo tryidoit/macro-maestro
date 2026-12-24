@@ -82,15 +82,21 @@ enum Sys {
     }
     static func tap(_ code: Int, _ mods: Int = 0) async {
         key(code, mods, down: true)
-        try? await Task.sleep(nanoseconds: 8_000_000)
+        try? await Task.sleep(nanoseconds: 2_000_000)
         key(code, mods, down: false)
-        try? await Task.sleep(nanoseconds: 8_000_000)
+        try? await Task.sleep(nanoseconds: 2_000_000)
+    }
+    /// Locks at once through the login framework. False if unavailable, so the caller can fall back.
+    static func lockNow() -> Bool {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY), let s = dlsym(h, "SACLockScreenImmediate") else { return false }
+        typealias Lock = @convention(c) () -> Int32
+        return unsafeBitCast(s, to: Lock.self)() == 0
     }
     static func settle() async {
-        for _ in 0..<60 {
+        for _ in 0..<240 {
             let f = CGEventSource.flagsState(.combinedSessionState)
             if Int(f.rawValue) & Keys.mask == 0 { return }
-            try? await Task.sleep(nanoseconds: 16_000_000)
+            try? await Task.sleep(nanoseconds: 4_000_000)
         }
     }
     static func type(_ s: String, delay: Int = 0) async {
@@ -110,7 +116,7 @@ enum Sys {
             }
             n += 1
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
-            else if n % 4 == 0 { try? await Task.sleep(nanoseconds: 6_000_000) }
+            else if n % 8 == 0 { try? await Task.sleep(nanoseconds: 3_000_000) }
         }
     }
 

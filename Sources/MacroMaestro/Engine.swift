@@ -10,10 +10,13 @@ final class Engine {
     private var tasks: [UUID: Task<Void, Never>] = [:]
 
     // MARK: running macros
-    func run(_ m: Macro, trigger: String = "", manual: Bool = false) {
+    /// Hot key presses that arrived while the macro was still running (one per macro).
+    private var queued: [UUID: (Macro, String)] = [:]
+
+    func run(_ m: Macro, trigger: String = "", manual: Bool = false, queue: Bool = false) {
         let s = Store.shared
         if !manual && (s.paused || !m.enabled) { return }
-        if tasks[m.id] != nil { return }
+        if tasks[m.id] != nil { if queue { queued[m.id] = (m, trigger) }; return }
         s.running += 1
         let t = Task { [weak self] in
             let c = Ctx(macro: m.name, trigger: trigger)
@@ -31,6 +34,7 @@ final class Engine {
             }
             self?.tasks[m.id] = nil
             s.running = max(0, s.running - 1)
+            if let next = self?.queued.removeValue(forKey: m.id) { self?.run(next.0, trigger: next.1) }
         }
         tasks[m.id] = t
     }
@@ -40,7 +44,7 @@ final class Engine {
         if UserDefaults.standard.object(forKey: "notifyErrors") as? Bool ?? true { Sys.notify("Macro failed: \(macro)", msg) }
     }
 
-    func cancelAll() { for t in tasks.values { t.cancel() } }
+    func cancelAll() { queued.removeAll(); for t in tasks.values { t.cancel() } }
 
     func exec(_ list: [Action], _ c: Ctx) async throws {
         for a in list where a.enabled {
@@ -415,6 +419,26 @@ final class Engine {
             }
             guard let r else { throw Flow.cancel(nil) }
             st.setVar(v("name"), r, c)
+        case "numberMenu":
+            let items = v("items").components(separatedBy: .newlines).filter { !$0.isEmpty }
+            guard let r = try await NumberMenu.choose(title: v("title"), items: items, modes: v("modes").components(separatedBy: .newlines)) else { throw Flow.cancel(nil) }
+            st.setVar(v("name"), r, c)
+        case "confirm":
+            let choice = try await ConfirmMenu.ask(title: v("title"), message: v("msg"), extra: v("dot"))
+            if choice == .restore { try await exec([Action(type: "unhideAll")], c) }
+            if choice != .confirm { throw Flow.cancel(nil) }
+            if ConfirmMenu.keyStamp > 0 {
+                let ms = Double(DispatchTime.now().uptimeNanoseconds - ConfirmMenu.keyStamp) / 1_000_000
+                DispatchQueue.main.async { MainActor.assumeIsolated { Store.shared.addLog("Confirm menu", String(format: "Continued %.1f ms after Enter", ms), false) } }
+            }
+        case "hideAll":
+            let began = ProcessInfo.processInfo.systemUptime
+            let left = await HideAll.run()
+            let ms = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
+            st.addLog("Hide all", left.isEmpty ? "Confirmed hidden in " + String(ms) + " ms" + (HideAll.slow.isEmpty ? "" : " (slow: " + HideAll.slow.sorted().joined(separator: ", ") + ")") : "Still showing: " + left.joined(separator: ", "), !left.isEmpty)
+        case "unhideAll":
+            let n = await HideAll.restore()
+            st.addLog("Unhide", n == 0 ? "Nothing saved to bring back" : "Brought back " + String(n) + " apps", false)
         case "speak":
             var args = ["--", v("text")]
             if !v("voice").isEmpty { args = ["-v", v("voice")] + args }
@@ -432,6 +456,7 @@ final class Engine {
             default: _ = await Sys.osa("set volume output volume \(max(0, min(100, ival("level"))))")
             }
         case "lockScreen":
+            if Sys.lockNow() { break }
             let cg = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"
             if FileManager.default.fileExists(atPath: cg) { _ = await Sys.run(cg, ["-suspend"]) }
             else { _ = await Sys.osa("tell application \"System Events\" to keystroke \"q\" using {control down, command down}") }

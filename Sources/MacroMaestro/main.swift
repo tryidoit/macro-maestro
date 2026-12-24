@@ -8,6 +8,7 @@ import UserNotifications
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static var shared: AppDelegate?
     var mainWindow: NSWindow?
+    private var awake: NSObjectProtocol?
     var settingsWindow: NSWindow?
     var status: NSStatusItem?
     var bag = Set<AnyCancellable>()
@@ -23,6 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = PermState.shared
         MMServer.shared.start()
         TriggerManager.shared.start()
+        // App Nap would delay hot keys and timers while the app sits in the background.
+        awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Hot keys must respond immediately")
+        NumberMenu.prewarm()
+        ConfirmMenu.prewarm("Lock and hide windows?", "Unhide windows")
         Store.shared.$paused.sink { [weak self] p in
             self?.status?.button?.image = NSImage(systemSymbolName: p ? "pause.circle" : "command.square", accessibilityDescription: "Macro Maestro")
         }.store(in: &bag)
