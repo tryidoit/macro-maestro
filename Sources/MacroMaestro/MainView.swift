@@ -308,6 +308,8 @@ struct GeneralSettings: View {
     @AppStorage("notifyErrors") private var notifyErrors = true
     @AppStorage("historyLimit") private var historyLimit = 100
     @AppStorage("hideOnLaunch") private var hideOnLaunch = false
+    @AppStorage("showMenuBarIcon") private var showMenuBarIcon = true
+    @AppStorage("showDockIcon") private var showDockIcon = true
     @State private var login = SMAppService.mainApp.status == .enabled
     @ObservedObject private var perms = PermState.shared
     @ObservedObject private var st = Store.shared
@@ -319,7 +321,13 @@ struct GeneralSettings: View {
                     do { if v { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } } catch {}
                     login = SMAppService.mainApp.status == .enabled
                 }))
-                Toggle("Start hidden (menu bar only)", isOn: $hideOnLaunch)
+                Toggle("Start hidden (no window at launch)", isOn: $hideOnLaunch)
+                Toggle("Show menu bar icon", isOn: $showMenuBarIcon)
+                Toggle("Show Dock icon", isOn: $showDockIcon)
+                if !showMenuBarIcon {
+                    Text("Status Menu macros can’t be picked while the icon is hidden. Open the app again to get this window back.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Notify when a macro fails", isOn: $notifyErrors)
                 Stepper("Clipboard history: \(historyLimit) items", value: $historyLimit, in: 10...1000, step: 10)
             }
@@ -349,6 +357,7 @@ struct GeneralSettings: View {
                     Button("Import from Keyboard Maestro…") { st.importKM() }
                     Button("Export All Macros…") { st.exportAll() }
                     Button("Show Data Folder") { NSWorkspace.shared.open(Store.dir) }
+                    Button("Back Up Now") { st.flush(); st.rotateBackup(force: true); st.objectWillChange.send() }
                 }
                 Menu("Restore a Backup") {
                     ForEach(Store.backups(), id: \.self) { u in Button(u.deletingPathExtension().lastPathComponent) { st.restore(u) } }

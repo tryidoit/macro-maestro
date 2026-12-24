@@ -15,9 +15,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         AppDelegate.shared = self
-        NSApp.setActivationPolicy(.regular)
         buildMenu()
         setupStatus()
+        applyIconPrefs()
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.applyIconPrefs() }.store(in: &bag)
         UNUserNotificationCenter.current().delegate = NotifDelegate.shared
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         _ = Store.shared
@@ -42,6 +45,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ n: Notification) { Store.shared.flush() }
+
+    // MARK: icons
+
+    /// Opening the app again always shows the main window, so hiding both icons never locks anyone out.
+    func applyIconPrefs() {
+        let d = UserDefaults.standard
+        let menu = d.object(forKey: "showMenuBarIcon") as? Bool ?? true
+        if status?.isVisible != menu { status?.isVisible = menu }
+        let policy: NSApplication.ActivationPolicy = (d.object(forKey: "showDockIcon") as? Bool ?? true) ? .regular : .accessory
+        if NSApp.activationPolicy() != policy {
+            let key = NSApp.keyWindow
+            NSApp.setActivationPolicy(policy)
+            if let key { NSApp.activate(ignoringOtherApps: true); key.makeKeyAndOrderFront(nil) }
+        }
+    }
 
     // MARK: windows
     func showMain() {

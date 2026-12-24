@@ -68,3 +68,7 @@ The *Copy prompt* button in the same tab gives an AI with terminal or computer a
 **Security:** every client needs its own token (Connect writes it for you), and the on/off switch is kept in the Keychain. The app listens on a Unix socket (`~/Library/Application Support/MacroMaestro/mm.sock`, mode 0600) and only accepts connections from your own user. AI control is off until you enable it.
 
 **ChatGPT and Gemini web apps** only accept internet-hosted connectors, so they cannot reach a local app. Use the Copy prompt option with a tool that can run commands, or Codex CLI / Gemini CLI.
+
+## 1.4
+
+Settings now has switches to show or hide the menu bar icon and the Dock icon (open the app again to get the window back), plus a Back Up Now button for your macros.
