@@ -12,7 +12,7 @@ private func confirmTap(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event: 
 @MainActor
 enum ConfirmMenu {
     enum Choice { case confirm, cancel, restore }
-    private static let enter = 76, zero = 82, dot = 65
+    private static let enter = 76, zero = 82, dot = 65, ret = 36, esc = 53
     private static var dotOn = false
     static var isOpen = false
     private static var closedAt: TimeInterval = 0
@@ -100,14 +100,16 @@ enum ConfirmMenu {
             if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
             return false
         }
-        guard code == enter || code == zero || (code == dot && (dotOn || held.contains(dot))) else { return false }
+        // Return and Esc count only while the panel is open (or to swallow their own release).
+        let extra = (code == ret || code == esc) && (isOpen || held.contains(code))
+        guard code == enter || code == zero || extra || (code == dot && (dotOn || held.contains(dot))) else { return false }
         if type == .keyUp { return held.remove(code) != nil }
         if repeated { return isOpen || held.contains(code) }
         held.remove(code)
         guard isOpen else { return false }
         held.insert(code)
         keyStamp = DispatchTime.now().uptimeNanoseconds
-        finish(code == enter ? .confirm : code == dot ? .restore : .cancel)   // acts on the press, the release is still swallowed
+        finish(code == enter || code == ret ? .confirm : code == dot ? .restore : .cancel)   // acts on the press, the release is still swallowed
         return true
     }
 

@@ -250,7 +250,8 @@ extension Store {
         let imp = KMImporter()
         let gs = imp.convert(root)
         if gs.isEmpty { Sys.alert("Nothing to import", "No Keyboard Maestro macros were found in that file."); return }
-        groups.append(contentsOf: gs)
+        guard let reviewed = review(gs) else { return }
+        groups.append(contentsOf: reviewed)
         if let first = gs.first?.macros.first { UIState.shared.pane = .macros; UIState.shared.sel = first.id }
         var msg = "Imported \(imp.macroCount) macros in \(gs.count) groups."
         if imp.filtersSkipped > 0 { msg += " (\(imp.filtersSkipped) built-in clipboard filters skipped.)" }

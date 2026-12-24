@@ -24,7 +24,11 @@ Needs the Xcode Command Line Tools (`xcode-select --install`).
 
 Your macros are stored in `~/Library/Application Support/MacroMaestro`.
 
-## AI control (v1.2)
+## New in 1.3
+
+Security and data-loss fixes, typed key codes, leader-key shortcuts, undo/redo and backups, import review, encrypted clipboard history.
+
+## AI control
 
 Let Claude, Cursor, Windsurf, VS Code (Copilot), Gemini CLI or Codex CLI create and run macros for you.
 
@@ -61,6 +65,6 @@ The *Copy prompt* button in the same tab gives an AI with terminal or computer a
 | `mm_save` | Create or update macros (partial updates supported) |
 | `mm_do` | Run, enable/disable, delete, duplicate, move, pause, variables, groups, or `act` to run actions without saving |
 
-**Security:** the app listens on a Unix socket (`~/Library/Application Support/MacroMaestro/mm.sock`, mode 0600) and only accepts connections from your own user. AI control is off until you enable it.
+**Security:** every client needs its own token (Connect writes it for you), and the on/off switch is kept in the Keychain. The app listens on a Unix socket (`~/Library/Application Support/MacroMaestro/mm.sock`, mode 0600) and only accepts connections from your own user. AI control is off until you enable it.
 
 **ChatGPT and Gemini web apps** only accept internet-hosted connectors, so they cannot reach a local app. Use the Copy prompt option with a tool that can run commands, or Codex CLI / Gemini CLI.

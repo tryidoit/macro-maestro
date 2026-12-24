@@ -183,17 +183,14 @@ struct NumberMenuView: View {
     @ViewBuilder private var legend: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 10) {
-                hint("1-9", modes.isEmpty ? "Choose" : "Open account")
-                if !modes.isEmpty { hint("Enter", "Open best") }
+                hint("1-9", "Choose")
+                if items.contains(where: { $0.hasSuffix("\tbest") }) { hint("Enter", "Choose ⏎ item") }
                 hint("0", "Cancel")
             }
             if !modes.isEmpty {
                 Text("Or press one of these first, then a number:").foregroundStyle(.secondary)
                 HStack(spacing: 10) {
-                    hint(".", "Quit")
-                    hint("+", "Open only this")
-                    hint("*", "5h limit on/off")
-                    hint("**", "Week limit on/off")
+                    ForEach([".", "+", "*", "**"].filter { modes[$0] != nil }, id: \.self) { k in hint(k, modes[k] ?? "") }
                 }
             }
         }

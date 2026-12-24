@@ -23,7 +23,9 @@ enum Cond {
         return !any
     }
     static func one(_ k: Condition, _ c: Ctx?) async -> Bool {
-        let r = k.type == "script" ? await script(k, c) : sync(k, c)
+        // sync() already applies Not; only the script branch needs it here.
+        guard k.type == "script" else { return sync(k, c) }
+        let r = await script(k, c)
         return k.negate ? !r : r
     }
 
@@ -72,10 +74,11 @@ enum Cond {
             let n = x("app").trimmingCharacters(in: .whitespaces)
             if (p["state"] ?? "Is Frontmost") == "Is Running" { r = Sys.running(n) != nil }
             else if let f = Sys.frontApp {
-                r = f.bundleIdentifier?.caseInsensitiveCompare(n) == .orderedSame || f.localizedName?.caseInsensitiveCompare(n) == .orderedSame
+                r = Sys.matches(f, n)
             } else { r = false }
         case "variable": r = compare(Store.shared.getVar(x("name"), c), p["op"] ?? "is", x("value"))
         case "text": r = compare(x("text"), p["op"] ?? "is", x("value"))
+        case "windowTitle": r = compare(Sys.windowTitle(), p["op"] ?? "contains", x("value"))
         case "clipboard": r = compare(Sys.clip, p["op"] ?? "contains", x("value"))
         case "file":
             var isDir: ObjCBool = false
@@ -112,8 +115,9 @@ enum Cond {
     }
 
     static func script(_ k: Condition, _ c: Ctx?) async -> Bool {
-        let s = Tok.expand(k.p["script"] ?? "", c)
-        let (o, _, code) = (k.p["kind"] ?? "Shell") == "Shell" ? await Sys.run("/bin/zsh", ["-c", s]) : await Sys.osa(s)
+        let shell = (k.p["kind"] ?? "Shell") == "Shell"
+        let (s, env) = Safe.expand(k.p["script"] ?? "", shell ? .shell : .applescript, c)
+        let (o, _, code) = shell ? await Sys.run("/bin/zsh", ["-c", s], env: env) : await Sys.osa(s, env: env)
         let out = o.trimmingCharacters(in: .whitespacesAndNewlines)
         let v = Tok.expand(k.p["value"] ?? "", c)
         switch k.p["op"] ?? "Succeeds" {

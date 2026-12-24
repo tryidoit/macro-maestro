@@ -36,7 +36,7 @@ final class HotKeys {
     }
 
     @discardableResult
-    func register(mods: Int, code: Int, onRelease: Bool, _ handler: @escaping () -> Void) -> Bool {
+    func register(mods: Int, code: Int, pressed onDown: (() -> Void)?, released onUp: (() -> Void)?) -> Bool {
         install()
         var cm: UInt32 = 0
         if mods & Keys.cmd != 0 { cm |= UInt32(cmdKey) }
@@ -48,7 +48,7 @@ final class HotKeys {
         let st = RegisterEventHotKey(UInt32(code), cm, EventHotKeyID(signature: OSType(0x4D4D4D4D), id: id), GetApplicationEventTarget(), 0, &ref)
         guard st == noErr, let ref else { return false }
         refs.append(ref)
-        if onRelease { released[id] = handler } else { pressed[id] = handler }
+        pressed[id] = onDown; released[id] = onUp
         return true
     }
 
@@ -60,6 +60,9 @@ private func tapCallback(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event:
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         DispatchQueue.main.async { MainActor.assumeIsolated { TriggerManager.shared.reenableTap() } }
         return Unmanaged.passUnretained(event)
+    }
+    if type == .leftMouseDown || type == .rightMouseDown {
+        DispatchQueue.main.async { MainActor.assumeIsolated { TriggerManager.shared.clearTyped() } }
     }
     guard type == .keyDown, event.getIntegerValueField(.eventSourceUserData) != kMarker else { return Unmanaged.passUnretained(event) }
     var chars = [UniChar](repeating: 0, count: 8)
@@ -91,7 +94,15 @@ final class TriggerManager {
     private var current: NSRunningApplication?
     private var bag = Set<AnyCancellable>()
     private var warned = Set<String>()
-    var hotTargets: [String: [UUID]] = [:]
+    var hotTargets: [String: [(id: UUID, then: String)]] = [:]
+    private var periodic: [String: Timer] = [:]
+    private var lastTimeCheck = Date()
+    private var recording = false
+
+    func setRecording(_ on: Bool) {
+        recording = on
+        if on { HotKeys.shared.unregisterAll(); registered = [] } else { rebuildHotkeys() }
+    }
 
     // MARK: lifecycle
     func start() {
@@ -122,10 +133,9 @@ final class TriggerManager {
 
     // MARK: scope
     func allows(_ g: MacroGroup, _ app: NSRunningApplication?) -> Bool {
-        if g.mode == "always" || g.apps.isEmpty { return true }
-        let hit = app.map { a in
-            g.apps.contains { $0.caseInsensitiveCompare(a.localizedName ?? "\u{0}") == .orderedSame || $0.caseInsensitiveCompare(a.bundleIdentifier ?? "\u{0}") == .orderedSame }
-        } ?? false
+        if g.mode == "always" { return true }
+        if g.apps.isEmpty { return g.mode != "only" }
+        let hit = app.map { a in g.apps.contains { Sys.matches(a, $0) } } ?? false
         return g.mode == "only" ? hit : !hit
     }
 
@@ -159,8 +169,8 @@ final class TriggerManager {
         Engine.shared.run(g.macros[l.1], trigger: value, queue: queue)
     }
 
-    func fire(_ type: String, _ value: String, where match: (Trigger) -> Bool = { _ in true }) {
-        let front = Sys.frontApp
+    func fire(_ type: String, _ value: String, app: NSRunningApplication? = nil, where match: (Trigger) -> Bool = { _ in true }) {
+        let front = app ?? Sys.frontApp
         for g in Store.shared.groups where g.enabled && allows(g, front) {
             for m in g.macros where m.enabled {
                 if m.triggers.contains(where: { $0.type == type && match($0) }) { Engine.shared.run(m, trigger: value, queue: type == "system") }
@@ -178,9 +188,9 @@ final class TriggerManager {
     private var wasTyping = false
 
     func rebuildHotkeys() {
-        let hk = HotKeys.shared
-        var targets: [String: [UUID]] = [:]
-        var adds: [(key: String, mods: Int, code: Int, release: Bool, label: String, name: String)] = []
+        if recording { return }
+        var targets: [String: [(id: UUID, then: String)]] = [:]
+        var adds: [(combo: String, mods: Int, code: Int, label: String, name: String)] = []
         defer { apply(targets, adds) }
         let st = Store.shared
         guard !st.paused else { return }
@@ -198,30 +208,47 @@ final class TriggerManager {
                         if warned.insert("bare" + m.name).inserted { st.addLog(m.name, "Hot key " + Keys.display(t.p["key"] ?? "") + " has no modifier, so it works in every app and blocks that key while macros run (use Pause to type it)", false) }
                     }
                     let id = m.id, label = Keys.display(t.p["key"] ?? "")
-                    let hkey = String(k.0) + "|" + String(k.1) + "|" + (t.p["event"] ?? "")
-                    if targets[hkey] != nil { targets[hkey]?.append(id); continue }
-                    targets[hkey] = [id]
-                    adds.append((hkey, k.0, k.1, t.p["event"] == "Released", label, m.name))
+                    let combo = Keys.make(k.0, k.1)
+                    let hkey = combo + (t.p["event"] == "Released" ? "|R" : "|P")
+                    if !adds.contains(where: { $0.combo == combo }) { adds.append((combo, k.0, k.1, label, m.name)) }
+                    targets[hkey, default: []].append((id, t.p["then"] ?? ""))
                 }
             }
         }
     }
 
     private var registered = Set<String>()
-    private func apply(_ targets: [String: [UUID]], _ adds: [(key: String, mods: Int, code: Int, release: Bool, label: String, name: String)]) {
+    private func apply(_ targets: [String: [(id: UUID, then: String)]], _ adds: [(combo: String, mods: Int, code: Int, label: String, name: String)]) {
         hotTargets = targets
-        let wanted = Set(targets.keys)
-        if wanted == registered { return }
+        let wanted = Set(adds.map { $0.combo })
+        // A refused registration is retried on the next rebuild.
+        if wanted == registered && Store.shared.hotFailed.isEmpty { return }
         let hk = HotKeys.shared
         hk.unregisterAll(); registered = wanted
+        var failed = Set<String>()
         for a in adds {
-            let hkey = a.key, label = a.label
-            let ok = hk.register(mods: a.mods, code: a.code, onRelease: a.release) {
-                if NumberMenu.isOpen || ConfirmMenu.shielding { return }
-                for i in TriggerManager.shared.hotTargets[hkey] ?? [] { TriggerManager.shared.fireMacro(i, label, queue: true) }
+            let combo = a.combo, label = a.label
+            let ok = hk.register(mods: a.mods, code: a.code,
+                                 pressed: { TriggerManager.shared.hit(combo + "|P", label) },
+                                 released: { TriggerManager.shared.hit(combo + "|R", label) })
+            if !ok {
+                failed.insert(combo)
+                if warned.insert(label + a.name).inserted { Store.shared.addLog(a.name, "Hot key " + label + " is already in use by another macro or app", true) }
             }
-            if !ok, warned.insert(label + a.name).inserted { Store.shared.addLog(a.name, "Hot key " + label + " is already in use by another macro or app", true) }
         }
+        if failed != Store.shared.hotFailed { Store.shared.hotFailed = failed }
+    }
+
+    func hit(_ key: String, _ label: String) {
+        if NumberMenu.isOpen || ConfirmMenu.shielding { return }
+        var next: [(mods: Int, code: Int, run: () -> Void)] = []
+        for t in hotTargets[key] ?? [] {
+            if let k = Keys.parse(t.then) {
+                let id = t.id
+                next.append((k.0, k.1, { TriggerManager.shared.fireMacro(id, label, queue: true) }))
+            } else { fireMacro(t.id, label, queue: true) }
+        }
+        if !next.isEmpty { Leader.wait(next) }
     }
 
     func rebuild() {
@@ -230,6 +257,7 @@ final class TriggerManager {
         timers.forEach { $0.invalidate() }
         timers.removeAll()
         typedList.removeAll()
+        var keep = Set<String>()
         var needTime = false, needFolder = false, needIdle = false
         if !st.paused {
             for g in st.groups where g.enabled {
@@ -243,9 +271,16 @@ final class TriggerManager {
                             let units: [String: Double] = ["Seconds": 1, "Minutes": 60, "Hours": 3600]
                             let unit: Double = units[t.p["unit"] ?? "Seconds"] ?? 1; let secs = max(1, (Double(t.p["every"] ?? "60") ?? 60) * unit)
                             let id = m.id
-                            timers.append(Timer.scheduledTimer(withTimeInterval: secs, repeats: true) { _ in
-                                MainActor.assumeIsolated { TriggerManager.shared.fireMacro(id, "") }
-                            })
+                            // Unchanged timers keep running, so editing a macro does not restart long intervals.
+                            let key = t.id.uuidString + "/" + id.uuidString + "/" + String(secs)
+                            keep.insert(key)
+                            if periodic[key] == nil {
+                                let timer = Timer(timeInterval: min(secs, 1e8), repeats: true) { _ in
+                                    MainActor.assumeIsolated { TriggerManager.shared.fireMacro(id, "") }
+                                }
+                                RunLoop.main.add(timer, forMode: .common)
+                                periodic[key] = timer
+                            }
                         case "time": needTime = true
                         case "folder": needFolder = true
                         case "system": if t.p["event"] == "Idle For" { needIdle = true }
@@ -255,6 +290,7 @@ final class TriggerManager {
                 }
             }
         }
+        for (k, t) in periodic where !keep.contains(k) { t.invalidate(); periodic[k] = nil }
         setTap(!typedList.isEmpty)
         if needTime { timers.append(Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in MainActor.assumeIsolated { TriggerManager.shared.checkTime() } }) }
         if needFolder { timers.append(Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in MainActor.assumeIsolated { TriggerManager.shared.checkFolders() } }) }
@@ -266,6 +302,9 @@ final class TriggerManager {
     private func checkTime() {
         let now = Date(), cal = Calendar.current
         let hm = String(format: "%02d:%02d", cal.component(.hour, from: now), cal.component(.minute, from: now))
+        let since = lastTimeCheck
+        lastTimeCheck = now
+        if now.timeIntervalSince(since) > 60 { runMissed(since, now) }
         let key = "\(cal.ordinality(of: .day, in: .era, for: now) ?? 0)-\(hm)"
         guard key != firedMinute else { return }
         firedMinute = key
@@ -273,6 +312,20 @@ final class TriggerManager {
         fire("time", hm) { t in
             guard let a = Cond.mins(t.p["at"] ?? ""), let b = Cond.mins(hm) else { return false }
             return a == b && Cond.dayOK(t.p["days"] ?? "Every Day", wd)
+        }
+    }
+
+    /// Time triggers that came due while the Mac slept, if the trigger asks for them. Runs once.
+    private func runMissed(_ since: Date, _ now: Date) {
+        let cal = Calendar.current
+        let minute = cal.dateInterval(of: .minute, for: now)?.start ?? now
+        fire("time", "missed") { t in
+            guard t.p["missed"] == "1", let a = Cond.mins(t.p["at"] ?? "") else { return false }
+            return [0, -1].contains { back in
+                guard let day = cal.date(byAdding: .day, value: back, to: now),
+                      let due = cal.date(bySettingHour: a / 60, minute: a % 60, second: 0, of: day) else { return false }
+                return due > since && due < minute && Cond.dayOK(t.p["days"] ?? "Every Day", cal.component(.weekday, from: due))
+            }
         }
     }
 
@@ -315,6 +368,7 @@ final class TriggerManager {
         if types.contains("org.nspasteboard.ConcealedType") || types.contains("org.nspasteboard.TransientType") || types.contains("org.nspasteboard.AutoGeneratedType") { return }
         guard let s = pb.string(forType: .string), !s.isEmpty else { return }
         let st = Store.shared
+        if s.utf8.count > 200_000 { fire("clipboard", s); return }   // too big to keep in history
         st.clips.removeAll { $0.text == s }
         st.clips.insert(ClipItem(text: s), at: 0)
         let lim = max(10, UserDefaults.standard.object(forKey: "historyLimit") as? Int ?? 100)
@@ -333,14 +387,15 @@ final class TriggerManager {
                     if event == "Activates", let app, app != NSRunningApplication.current {
                         if let c = tm.current, c != app { Sys.prevApp = c }
                         tm.current = app
+                        tm.buffer = ""
                         tm.rebuildHotkeys()
                     }
                     let nm = app?.localizedName ?? ""
-                    tm.fire("app", nm) { t in
+                    tm.fire("app", nm, app: app) { t in
                         guard t.p["event"] == event else { return false }
                         let want = (t.p["app"] ?? "").trimmingCharacters(in: .whitespaces)
                         guard !want.isEmpty, let app else { return want.isEmpty }
-                        return want.caseInsensitiveCompare(app.localizedName ?? "\u{0}") == .orderedSame || want.caseInsensitiveCompare(app.bundleIdentifier ?? "\u{0}") == .orderedSame
+                        return Sys.matches(app, want)
                     }
                 }
             }
@@ -378,7 +433,7 @@ final class TriggerManager {
         }
         guard tap == nil else { return }
         if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
-        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        let mask = CGEventMask((1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.rightMouseDown.rawValue))
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly, eventsOfInterest: mask, callback: tapCallback, userInfo: nil) else {
             Store.shared.addLog("Typed String Triggers", "Cannot monitor typing. Allow Macro Maestro under Privacy & Security → Input Monitoring, then reopen it.", true)
             Store.shared.tapActive = false
@@ -390,11 +445,14 @@ final class TriggerManager {
         tap = t; tapSource = s; Store.shared.tapActive = true
     }
 
+    func clearTyped() { buffer = "" }
     func reenableTap() { if let t = tap { CGEvent.tapEnable(tap: t, enable: true) } }
     func retryTap() { if tap == nil && !typedList.isEmpty { setTap(true) } }
 
     func typed(_ s: String, _ code: Int, _ flags: Int) {
         if NumberMenu.isOpen || ConfirmMenu.isOpen { buffer = String(); return }
+        // Never fire while typing into Macro Maestro's own fields.
+        if NSApp.keyWindow?.firstResponder is NSText { buffer = String(); return }
         if flags & (Keys.cmd | Keys.ctrl) != 0 { buffer = ""; return }
         switch code {
         case 51: if !buffer.isEmpty { buffer.removeLast() }; return
@@ -407,9 +465,10 @@ final class TriggerManager {
         for e in typedList {
             let hit = e.nocase ? buffer.lowercased().hasSuffix(e.text.lowercased()) : buffer.hasSuffix(e.text)
             guard hit else { continue }
-            buffer = ""
             let st = Store.shared
-            guard let l = st.locate(e.id), allows(st.groups[l.0], Sys.frontApp) else { return }
+            // A trigger that is out of scope must not block another that matches.
+            guard let l = st.locate(e.id), st.groups[l.0].enabled, allows(st.groups[l.0], Sys.frontApp) else { continue }
+            buffer = ""
             let m = st.groups[l.0].macros[l.1]
             let n = e.text.count, del = e.del, text = e.text
             Task { @MainActor in

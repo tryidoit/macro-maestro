@@ -15,7 +15,7 @@ rm -rf /tmp/mm.iconset; mkdir -p /tmp/mm.iconset
 swift icon.swift /tmp/mm.iconset
 iconutil -c icns /tmp/mm.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 sed -n "/<<'PLIST'/,/^PLIST\$/p" make-app.sh | sed '1d;$d' > "$APP/Contents/Info.plist"
-codesign --force --deep -s - -r='designated => identifier "com.tryidoit.macromaestro"' "$APP"
+codesign --force --options runtime --entitlements entitlements.plist -s - "$APP"
 VER=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
 STAGE=$(mktemp -d)
 cp -R "$APP" "$STAGE/"

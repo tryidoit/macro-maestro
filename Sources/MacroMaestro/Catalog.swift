@@ -49,7 +49,7 @@ enum Catalog {
     static let engines = ["Google", "DuckDuckGo", "Bing", "Wikipedia", "YouTube", "Apple Maps", "GitHub"]
 
     static let textA: [Spec] = [
-        Spec("typeText", "Insert Text by Typing", "Text", "text.cursor", [F("text", "Text", .multi), F("delay", "Delay per character (ms)", .number, "0")]),
+        Spec("typeText", "Insert Text by Typing", "Text", "text.cursor", [F("text", "Text", .multi), F("delay", "Delay per character (ms)", .number, "0"), F("codes", "Interpret key codes", .bool, "0")]),
         Spec("pasteText", "Insert Text by Pasting", "Text", "doc.on.clipboard", [F("text", "Text", .multi)]),
         Spec("setVar", "Set Variable to Text", "Text", "equal.square", [F("name", "Variable"), F("text", "Text", .multi)]),
         Spec("calcVar", "Set Variable to Calculation", "Text", "plus.forwardslash.minus", [F("name", "Variable"), F("expr", "Expression")]),
@@ -181,16 +181,17 @@ enum Catalog {
         Spec("displays", "Display Count", "", "display.2", [F("op", "Condition", .choice(["=", "≥", "≤"])), F("n", "Count", .number, "2")]),
         Spec("network", "Network", "", "wifi", [F("state", "State", .choice(["Online", "Offline"]))]),
         Spec("power", "Power Source", "", "bolt.batteryblock", [F("state", "State", .choice(["AC Power", "Battery"]))]),
+        Spec("windowTitle", "Front Window Title", "", "macwindow", [F("op", "Condition", .choice(ops)), F("value", "Value")]),
         Spec("appearance", "Appearance", "", "circle.lefthalf.filled", [F("mode", "Mode", .choice(["Dark", "Light"]))]),
     ]
     static let condSpec: [String: Spec] = Dictionary(uniqueKeysWithValues: conditions.map { ($0.type, $0) })
 
     static let sysEvents = ["Engine Launch", "Wake", "Sleep", "Screen Locked", "Screen Unlocked", "Display Layout Changed", "Volume Mounted", "Volume Unmounted", "Idle For"]
     static let triggers: [Spec] = [
-        Spec("hotkey", "Hot Key", "", "keyboard", [F("key", "Key", .key), F("event", "Fires When", .choice(["Pressed", "Released"]))]),
+        Spec("hotkey", "Hot Key", "", "keyboard", [F("key", "Key", .key), F("event", "Fires When", .choice(["Pressed", "Released"])), F("then", "Then key (optional)", .key)]),
         Spec("typed", "Typed String", "", "text.cursor", [F("text", "Text"), F("delete", "Delete Typed Text", .bool, "1"), F("nocase", "Ignore Case", .bool, "0")]),
         Spec("app", "Application", "", "app.badge", [F("event", "When App", .choice(["Launches", "Quits", "Activates", "Deactivates"])), F("app", "Application (blank = any)", .app)]),
-        Spec("time", "Time of Day", "", "clock", [F("at", "At (HH:mm)", .text, "09:00"), F("days", "Days", .choice(days))]),
+        Spec("time", "Time of Day", "", "clock", [F("at", "At (HH:mm)", .text, "09:00"), F("days", "Days", .choice(days)), F("missed", "Run after wake if missed", .bool, "0")]),
         Spec("periodic", "Periodically", "", "timer", [F("every", "Every", .number, "60"), F("unit", "Unit", .choice(["Seconds", "Minutes", "Hours"]))]),
         Spec("system", "System Event", "", "macbook", [F("event", "Event", .choice(sysEvents)), F("idle", "Idle Seconds", .number, "300")]),
         Spec("clipboard", "Clipboard Changed", "", "doc.on.clipboard"),
@@ -213,7 +214,7 @@ enum Catalog {
         for f in s.fields {
             switch f.kind {
             case .choice, .bool: continue
-            case .key: if let v = p[f.k], !v.isEmpty { return Keys.display(v) }
+            case .key: if let v = p[f.k], !v.isEmpty { return v.split(separator: " ").map { Keys.display(String($0)) }.joined(separator: " ") }
             default: if let v = p[f.k], !v.isEmpty { return String(v.replacingOccurrences(of: "\n", with: " ⏎ ").prefix(70)) }
             }
         }

@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
+import CryptoKit
 
 struct Condition: Codable, Identifiable, Hashable {
     var id = UUID()
@@ -64,6 +65,7 @@ final class Ctx {
     var macro: String
     var trigger: String
     var depth: Int
+    var failed: String?
     init(macro: String, trigger: String = "", depth: Int = 0) { self.macro = macro; self.trigger = trigger; self.depth = depth }
     @MainActor func x(_ s: String) -> String { Tok.expand(s, self) }
 }
@@ -89,22 +91,27 @@ func reid(_ m: Macro) -> Macro {
 final class Store: ObservableObject {
     static let shared = Store()
     static let dir: URL = {
+        if Store.testing { return FileManager.default.temporaryDirectory.appendingPathComponent("mm-selftest-" + UUID().uuidString) }
         let u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MacroMaestro")
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         return u
     }()
-    @Published var groups: [MacroGroup] = [] { didSet { saveSoon(); TriggerManager.shared.rebuildSoon() } }
+    @Published var groups: [MacroGroup] = [] { didSet { noteChange(oldValue); saveSoon(); TriggerManager.shared.rebuildSoon() } }
+    var undoStack: [[MacroGroup]] = [], redoStack: [[MacroGroup]] = []
+    var undoing = false, lastChange = Date.distantPast, lastBackup = Date.distantPast
+    var clipKey: CryptoKit.SymmetricKey?
     @Published var variables: [String: String] = [:] { didSet { saveVarsSoon() } }
     @Published var clips: [ClipItem] = [] { didSet { saveClipsSoon() } }
     @Published var log: [LogEntry] = []
     @Published var paused = false
     @Published var running = 0
     @Published var tapActive = false
+    @Published var hotFailed = Set<String>()
     var runs: [UUID: Int] = [:]
     private var w1: DispatchWorkItem?, w2: DispatchWorkItem?, w3: DispatchWorkItem?
 
-    private init() { load() }
-    func flush() { write(groups, "macros.json"); write(variables, "variables.json"); write(clips, "clips.json") }
+    private init() { undoing = true; load(); undoing = false }
+    func flush() { if Store.testing { return }; write(groups, "macros.json"); write(variables, "variables.json"); saveClips() }
 
     // MARK: persistence
     private func load() {
@@ -113,10 +120,11 @@ final class Store: ObservableObject {
            let g = try? JSONDecoder().decode([MacroGroup].self, from: data) { groups = g } else { Store.backupBad(d, "macros.json"); groups = Samples.groups() }
         if let data = try? Data(contentsOf: d.appendingPathComponent("variables.json")),
            let v = try? JSONDecoder().decode([String: String].self, from: data) { variables = v }
-        if let data = try? Data(contentsOf: d.appendingPathComponent("clips.json")),
-           let c = try? JSONDecoder().decode([ClipItem].self, from: data) { clips = c }
+        else { Store.backupBad(d, "variables.json") }
+        loadClips()
+        rotateBackup(force: true)
     }
-    private static func backupBad(_ d: URL, _ name: String) {
+    static func backupBad(_ d: URL, _ name: String) {
         let src = d.appendingPathComponent(name)
         guard FileManager.default.fileExists(atPath: src.path) else { return }
         let dst = d.appendingPathComponent(name + ".corrupt-" + String(Int(Date().timeIntervalSince1970)))
@@ -124,6 +132,8 @@ final class Store: ObservableObject {
     }
 
     private func write<T: Encodable>(_ v: T, _ name: String) {
+        if Store.testing { return }
+        if name == "macros.json" { rotateBackup() }
         if let data = try? JSONEncoder().encode(v) { try? data.write(to: Store.dir.appendingPathComponent(name), options: .atomic) }
     }
     private func saveSoon() {
@@ -138,7 +148,7 @@ final class Store: ObservableObject {
     }
     private func saveClipsSoon() {
         w3?.cancel()
-        let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { if let s = self { s.write(s.clips, "clips.json") } } }
+        let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.saveClips() } }
         w3 = w; DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: w)
     }
 
@@ -154,9 +164,9 @@ final class Store: ObservableObject {
         return nil
     }
     func gBinding(_ id: UUID) -> Binding<MacroGroup>? {
-        guard let i = groups.firstIndex(where: { $0.id == id }) else { return nil }
-        return Binding(get: { self.groups.indices.contains(i) ? self.groups[i] : MacroGroup() },
-                       set: { if self.groups.indices.contains(i) { self.groups[i] = $0 } })
+        guard groups.contains(where: { $0.id == id }) else { return nil }
+        return Binding(get: { self.groups.first { $0.id == id } ?? MacroGroup() },
+                       set: { v in if let i = self.groups.firstIndex(where: { $0.id == id }) { self.groups[i] = v } })
     }
     func mBinding(_ id: UUID) -> Binding<Macro>? {
         guard let loc = locate(id) else { return nil }

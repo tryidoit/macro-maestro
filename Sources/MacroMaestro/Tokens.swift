@@ -6,10 +6,10 @@ struct CalcErr: Error {}
 struct Calc {
     private var s: [Character]
     private var i = 0
-    private let lookup: (String) -> Double
-    init(_ t: String, lookup: @escaping (String) -> Double) { s = Array(t); self.lookup = lookup }
+    private let lookup: (String) -> Double?
+    init(_ t: String, lookup: @escaping (String) -> Double?) { s = Array(t); self.lookup = lookup }
 
-    static func eval(_ t: String, lookup: @escaping (String) -> Double) -> Double? {
+    static func eval(_ t: String, lookup: @escaping (String) -> Double?) -> Double? {
         if t.count > 2000 { return nil }
         var c = Calc(t, lookup: lookup)
         guard let v = try? c.expr() else { return nil }
@@ -83,7 +83,9 @@ struct Calc {
             switch name.lowercased() {
             case "pi": return Double.pi
             case "e": return M_E
-            default: return lookup(name)
+            default:
+                guard let v = lookup(name) else { throw CalcErr() }
+                return v
             }
         }
         throw CalcErr()
@@ -130,10 +132,15 @@ enum Tok {
     }
 
     static func calc(_ expr: String, _ c: Ctx?) -> Double? {
-        Calc.eval(expr, lookup: { Double(Store.shared.getVar($0, c).trimmingCharacters(in: .whitespaces)) ?? 0 })
+        // An unknown or non-numeric variable is an error; an existing empty one counts as 0.
+        Calc.eval(expr, lookup: { n in
+            let known = Store.isLocal(n) ? c?.locals[n] : Store.shared.variables[n]
+            guard let t = known?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+            return t.isEmpty ? 0 : Double(t)
+        })
     }
 
-    static func expand(_ s: String, _ c: Ctx?) -> String {
+    static func expand(_ s: String, _ c: Ctx?, wrap: ((String, String) -> String)? = nil) -> String {
         guard s.contains("%") else { return s }
         let ch = Array(s)
         var out = ""
@@ -148,13 +155,14 @@ enum Tok {
                 var k = j + 1
                 while k < ch.count, ch[k] != "%" { k += 1 }
                 if k < ch.count {
-                    out += argValue(name, String(ch[(j + 1)..<k]), c)
+                    let v = argValue(name, String(ch[(j + 1)..<k]), c)
+                    out += wrap?(out, v) ?? v
                     i = k + 1
                     continue
                 }
                 out.append("%"); i += 1; continue
             }
-            if let v = simple(name, c) { out += v; i = j + 1; continue }
+            if let v = simple(name, c) { out += wrap?(out, v) ?? v; i = j + 1; continue }
             out.append("%"); i += 1
         }
         return out
@@ -163,7 +171,10 @@ enum Tok {
     private static func argValue(_ name: String, _ arg: String, _ c: Ctx?) -> String {
         switch name {
         case "Variable": return Store.shared.getVar(arg, c)
-        case "Calculate": return calc(arg, c).map(fmt) ?? ""
+        case "Calculate":
+            if let r = calc(arg, c), r.isFinite { return fmt(r) }
+            Store.shared.addLog(c?.macro ?? "Token", "Cannot calculate “" + arg + "”", true)
+            return ""
         case "ICUDateTime", "ICUUTCDateTime":
             let f = DateFormatter(); f.dateFormat = arg
             if name == "ICUUTCDateTime" { f.timeZone = TimeZone(identifier: "UTC") }

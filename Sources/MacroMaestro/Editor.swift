@@ -8,7 +8,7 @@ final class RecorderView: NSView {
     var onChange: (String) -> Void = { _ in }
     var recording = false { didSet {
         needsDisplay = true
-        if oldValue != recording { if recording { HotKeys.shared.unregisterAll() } else { TriggerManager.shared.rebuildHotkeys() } }
+        if oldValue != recording { TriggerManager.shared.setRecording(recording) }
     } }
     var hot = false
     private var winObs: NSObjectProtocol?
@@ -50,7 +50,8 @@ final class RecorderView: NSView {
         (recording ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke()
         path.lineWidth = 1
         path.stroke()
-        let text = recording ? "Type shortcut…" : (value.isEmpty ? "Click to record" : Keys.display(value))
+        let shown = value.split(separator: " ").map { Keys.display(String($0)) }.joined(separator: " ")
+        let text = recording ? "Type shortcut…" : (value.isEmpty ? "Click to record" : shown)
         let color: NSColor = (value.isEmpty || recording) ? .secondaryLabelColor : .labelColor
         let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: color]
         let size = (text as NSString).size(withAttributes: attrs)
@@ -158,7 +159,7 @@ struct FieldView: View {
                 Button("Choose…") { if let a = pickPath(folder: true) { p[f.k] = a } }
             }
         case .key:
-            KeyRecorder(hot: !tokens, value: val).frame(width: 160, height: 24)
+            KeyField(hot: !tokens, sequence: tokens, value: val)
         case .bool:
             EmptyView()
         }
@@ -252,6 +253,10 @@ struct TriggerRow: View {
                     FieldsForm(spec: s, p: $t.p, tokens: false)
                 }
             }
+            if t.type == "hotkey", let k = t.p["key"], let mc = Keys.parse(k), Store.shared.hotFailed.contains(Keys.make(mc.0, mc.1)) {
+                Label("macOS refused this shortcut (another app is probably using it)", systemImage: "xmark.octagon")
+                    .font(.caption).foregroundStyle(.red)
+            }
             if t.type == "hotkey", let k = t.p["key"], !k.isEmpty {
                 let others = Store.shared.hotkeyUsers(k, except: t.id)
                 if !others.isEmpty {
@@ -326,6 +331,16 @@ struct ActionRow: View {
     let onDup: () -> Void
     @State private var open = false
 
+    private func test() {
+        let action = a
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)   // time to click into the target app
+            var one = action; one.enabled = true
+            do { try await Engine.shared.runAdHoc([one], Ctx(macro: "Test")); Store.shared.addLog("Test", (Catalog.actionSpec[one.type]?.title ?? one.type) + " finished") }
+            catch { Store.shared.addLog("Test", (error as? ActionError)?.msg ?? "Cancelled", true) }
+        }
+    }
+
     private var spec: Spec? { Catalog.actionSpec[a.type] }
     private var tint: Color { Catalog.color(spec?.cat ?? "") }
 
@@ -353,6 +368,7 @@ struct ActionRow: View {
                     Button("Move Up") { onMove(-1) }
                     Button("Move Down") { onMove(1) }
                     Button("Duplicate", action: onDup)
+                    Button("Test This Action (after 1.5 s)", action: test)
                     Divider()
                     Button("Delete", role: .destructive, action: onDelete)
                 } label: { Image(systemName: "ellipsis.circle") }

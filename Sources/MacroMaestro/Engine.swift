@@ -29,8 +29,8 @@ final class Engine {
                 catch Flow.brk {}
                 catch Flow.cont {}
                 catch is CancellationError { s.addLog(m.name, "Cancelled") }
-                catch let e as ActionError { self?.fail(m.name, e.msg) }
-                catch { self?.fail(m.name, error.localizedDescription) }
+                catch let e as ActionError { self?.fail(m.name, (c.failed.map { $0 + ": " } ?? "") + e.msg) }
+                catch { self?.fail(m.name, (c.failed.map { $0 + ": " } ?? "") + error.localizedDescription) }
             }
             self?.tasks[m.id] = nil
             s.running = max(0, s.running - 1)
@@ -46,10 +46,28 @@ final class Engine {
 
     func cancelAll() { queued.removeAll(); for t in tasks.values { t.cancel() } }
 
+    /// Runs unsaved actions (AI `act`) as a tracked task so Stop All reaches them.
+    func runAdHoc(_ acts: [Action], _ c: Ctx) async throws {
+        let id = UUID(), s = Store.shared
+        var failure: Error?
+        let t = Task { @MainActor in
+            do { try await self.exec(acts, c) } catch { failure = error }
+        }
+        tasks[id] = t; s.running += 1
+        await t.value
+        tasks[id] = nil; s.running = max(0, s.running - 1)
+        if let failure { throw failure }
+    }
+
     func exec(_ list: [Action], _ c: Ctx) async throws {
         for a in list where a.enabled {
             try Task.checkCancellation()
-            try await one(a, c)
+            do { try await one(a, c) }
+            catch let f as Flow { throw f }
+            catch {
+                if c.failed == nil { c.failed = Catalog.actionSpec[a.type]?.title ?? a.type }
+                throw error
+            }
         }
     }
 
@@ -60,7 +78,7 @@ final class Engine {
             let n = c.x(a.p["var"] ?? "")
             Store.shared.setVar(n.isEmpty ? "Local__Result" : n, s, c)
         case "Clipboard": Sys.setClip(s)
-        case "Display": if s.count < 90 { Sys.largeType(s, seconds: 3) } else { Sys.alert("Result", String(s.prefix(3000))) }
+        case "Display": if s.count < 90 { Sys.largeType(s, seconds: 3) } else { await Sys.alertAsync("Result", String(s.prefix(3000))) }
         case "Notification": Sys.notify("Macro Maestro", s)
         case "Type": await Sys.settle(); await Sys.type(s)
         case "Paste": await Sys.paste(s)
@@ -118,17 +136,43 @@ final class Engine {
         }
         return jsonString(cur)
     }
-    private func setPath(_ obj: Any?, _ keys: ArraySlice<String>, _ value: Any) -> Any {
+    func setPath(_ obj: Any?, _ keys: ArraySlice<String>, _ value: Any) throws -> Any {
         guard let k = keys.first else { return value }
         let rest = keys.dropFirst()
-        if let i = Int(k), var arr = obj as? [Any] {
+        if var arr = obj as? [Any] {
+            guard let i = Int(k), i >= 0, i <= 100_000 else { throw ActionError("Bad array index “\(k)” (0 to 100000)") }
             while arr.count <= i { arr.append(NSNull()) }
-            arr[i] = setPath(arr[i], rest, value)
+            arr[i] = try setPath(arr[i], rest, value)
             return arr
         }
+        if let obj, !(obj is NSNull), !(obj is [String: Any]) { throw ActionError("Cannot set “\(k)” inside a plain value") }
         var dict = (obj as? [String: Any]) ?? [:]
-        dict[k] = setPath(dict[k], rest, value)
+        dict[k] = try setPath(dict[k], rest, value)
         return dict
+    }
+
+    static func downloadName(_ url: URL) -> String {
+        let n = url.lastPathComponent
+        return n.isEmpty || n == "." || n == ".." || n.contains("/") ? "download" : n
+    }
+
+    /// Puts a downloaded file at `path`. Never removes a folder; replaces a file atomically.
+    static func place(_ tmp: URL, at path: String) throws {
+        var isDir: ObjCBool = false
+        let dest = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: path, isDirectory: &isDir) {
+            if isDir.boolValue { throw ActionError("Cannot save over a folder: " + path) }
+            _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
+        } else { try FileManager.default.moveItem(at: tmp, to: dest) }
+    }
+
+    static func numberRange(_ src: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: "(-?[0-9]+)\\s*(?:\\.{2,3}|…|-|to|\\s)\\s*(-?[0-9]+)"),
+              let m = re.firstMatch(in: src, range: NSRange(src.startIndex..., in: src)),
+              let ra = Range(m.range(at: 1), in: src), let rb = Range(m.range(at: 2), in: src),
+              let a = Int(src[ra]), let b = Int(src[rb]),
+              abs(a) <= 1_000_000_000, abs(b) <= 1_000_000_000, abs(b - a) <= 100_000 else { return [] }
+        return (a <= b ? Array(a...b) : Array((b...a).reversed())).map(String.init)
     }
 
     private func point(_ x: String, _ y: String, _ rel: String) -> CGPoint {
@@ -189,12 +233,24 @@ final class Engine {
 
         switch a.type {
         // ---- text
-        case "typeText": await Sys.settle(); await Sys.type(v("text"), delay: min(500, max(0, ival("delay"))))
+        case "typeText":
+            let delay = min(500, max(0, ival("delay")))
+            // Key codes are read from the stored text before tokens expand, so clipboard text can't press keys.
+            let steps = try raw("codes") == "1" ? KeyScript.parse(raw("text")) : [.text(raw("text"))]
+            await Sys.settle()
+            for step in steps {
+                try Task.checkCancellation()
+                switch step {
+                case .text(let t): await Sys.type(c.x(t), delay: delay)
+                case .key(let m, let k, let n): for _ in 0..<n { try Task.checkCancellation(); await Sys.tap(k, m) }
+                case .wait(let ms): try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+                }
+            }
         case "pasteText": await Sys.paste(v("text"))
         case "setVar": st.setVar(v("name"), v("text"), c)
         case "calcVar":
             let e = v("expr")
-            guard let r = Tok.calc(e, c) else { throw ActionError("Cannot calculate “\(e)”") }
+            guard let r = Tok.calc(e, c), r.isFinite else { throw ActionError("Cannot calculate “\(e)” (bad syntax, unknown variable or division by zero)") }
             st.setVar(v("name"), Tok.fmt(r), c)
         case "appendVar": st.setVar(v("name"), st.getVar(v("name"), c) + v("text"), c)
         case "prependVar": st.setVar(v("name"), v("text") + st.getVar(v("name"), c), c)
@@ -230,7 +286,8 @@ final class Engine {
             let val = v("value")
             let parsed: Any = val.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) } ?? val
             let keys = v("path").split(separator: ".").map(String.init)
-            let newRoot = setPath(root, keys[...], parsed)
+            if root == nil && !keys.isEmpty && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { throw ActionError("Variable does not hold JSON; left unchanged") }
+            let newRoot = try setPath(root, keys[...], parsed)
             if let d = try? JSONSerialization.data(withJSONObject: newRoot, options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]) {
                 st.setVar(v("name"), String(decoding: d, as: UTF8.self), c)
             }
@@ -240,8 +297,8 @@ final class Engine {
         case "deleteVar": st.delVar(v("name"), c)
 
         // ---- clipboard
-        case "copy": await Sys.settle(); await Sys.tap(8, Keys.cmd); try await Task.sleep(nanoseconds: 120_000_000)
-        case "cut": await Sys.settle(); await Sys.tap(7, Keys.cmd); try await Task.sleep(nanoseconds: 120_000_000)
+        case "copy": try await Sys.copyKey(8)
+        case "cut": try await Sys.copyKey(7)
         case "paste": await Sys.settle(); await Sys.tap(9, Keys.cmd)
         case "setClip": Sys.setClip(v("text"))
         case "plainClip": Sys.setClip(Sys.clip)
@@ -253,7 +310,7 @@ final class Engine {
             guard n >= 0, st.clips.indices.contains(n) else { throw ActionError("No clipboard history item \(n) back") }
             await Sys.paste(st.clips[n].text)
         case "saveClip":
-            await Sys.settle(); await Sys.tap(8, Keys.cmd); try await Task.sleep(nanoseconds: 150_000_000)
+            try await Sys.copyKey(8)
             st.variables["NamedClipboard__" + v("name")] = Sys.clip
         case "pasteNamed":
             guard let t = st.variables["NamedClipboard__" + v("name")] else { throw ActionError("No clipboard named “\(v("name"))”") }
@@ -261,9 +318,13 @@ final class Engine {
 
         // ---- keyboard & mouse
         case "keystroke":
-            guard let k = Keys.parse(raw("key")) else { throw ActionError("No keystroke set") }
+            let keys = raw("key").split(separator: " ").compactMap { Keys.parse(String($0)) }
+            guard !keys.isEmpty else { throw ActionError("No keystroke set") }
             await Sys.settle()
-            for _ in 0..<min(1000, max(1, ival("count"))) { await Sys.tap(k.1, k.0) }
+            for _ in 0..<min(1000, max(1, ival("count"))) {
+                try Task.checkCancellation()
+                for k in keys { await Sys.tap(k.1, k.0) }
+            }
         case "mouseMove": Sys.post(.mouseMoved, point(v("x"), v("y"), raw("rel")), .left, 0)
         case "mouseClick":
             let b = ["Left": 0, "Right": 1, "Middle": 2][raw("button")] ?? 0
@@ -275,13 +336,13 @@ final class Engine {
         case "activateApp": try await Sys.activate(v("app"))
         case "quitApp": Sys.running(v("app"))?.terminate()
         case "forceQuit": Sys.running(v("app"))?.forceTerminate()
-        case "hideApp": (Sys.running(v("app")) ?? Sys.frontApp)?.hide()
+        case "hideApp": (v("app").trimmingCharacters(in: .whitespaces).isEmpty ? Sys.frontApp : Sys.running(v("app")))?.hide()
         case "hideOthers":
             let me = NSRunningApplication.current, front = Sys.frontApp
             for r in NSWorkspace.shared.runningApplications where r.activationPolicy == .regular && r != front && r != me { r.hide() }
         case "prevApp": if let p = Sys.prevApp { Sys.focus(p) }
         case "openThing": Sys.open(v("path"), app: v("app"))
-        case "openURL": Sys.open(v("url"), app: v("app"))
+        case "openURL": Sys.open(Sys.webURL(v("url")), app: v("app"))
         case "webSearch":
             let bases = ["Google": "https://www.google.com/search?q=", "DuckDuckGo": "https://duckduckgo.com/?q=", "Bing": "https://www.bing.com/search?q=",
                          "Wikipedia": "https://en.wikipedia.org/w/index.php?search=", "YouTube": "https://www.youtube.com/results?search_query=",
@@ -376,32 +437,34 @@ final class Engine {
             st.setVar(v("name"), trimmed(r.0), c)
         case "chooseFile":
             let dirOnly = raw("folder") == "1", msg = v("msg")
-            let path: String? = Sys.modal {
+            let r0: String? = await Sys.modalAsync {
                 let p = NSOpenPanel(); p.canChooseFiles = !dirOnly; p.canChooseDirectories = dirOnly; p.message = msg
                 return p.runModal() == .OK ? p.url?.path : nil
             }
-            guard let path else { throw Flow.cancel(nil) }
+            guard let path = r0 else { throw Flow.cancel(nil) }
             st.setVar(v("name"), path, c)
         case "download":
             guard let url = URL(string: v("url")) else { throw ActionError("Invalid URL") }
-            let (tmp, _) = try await URLSession.shared.download(from: url)
+            let (tmp, resp) = try await URLSession.shared.download(from: url)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            if let h = resp as? HTTPURLResponse, h.statusCode >= 400 { throw ActionError("Download failed: HTTP \(h.statusCode)") }
             var d = Sys.expand(v("dest"))
+            if d.isEmpty { throw ActionError("Choose where to save the download") }
             var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: d, isDirectory: &isDir), isDir.boolValue { d += "/" + (url.lastPathComponent.isEmpty ? "download" : url.lastPathComponent) }
-            try? FileManager.default.removeItem(atPath: d)
-            try FileManager.default.moveItem(at: tmp, to: URL(fileURLWithPath: d))
+            if FileManager.default.fileExists(atPath: d, isDirectory: &isDir), isDir.boolValue { d += "/" + Engine.downloadName(url) }
+            try Engine.place(tmp, at: d)
 
         // ---- system
         case "notify": Sys.notify(v("title").isEmpty ? "Macro Maestro" : v("title"), v("text"), sound: raw("sound") == "1")
         case "displayText":
             switch raw("mode") {
-            case "Alert": Sys.alert("Macro Maestro", v("text"))
+            case "Alert": await Sys.alertAsync("Macro Maestro", v("text"))
             case "Notification": Sys.notify("Macro Maestro", v("text"))
             default: Sys.largeType(v("text"))
             }
         case "prompt":
             let title = v("title"), msg = v("msg"), def = v("def")
-            let r: String? = Sys.modal {
+            let r: String? = await Sys.modalAsync {
                 let al = NSAlert(); al.messageText = title.isEmpty ? "Macro Maestro" : title; al.informativeText = msg
                 let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24)); tf.stringValue = def
                 al.accessoryView = tf; al.addButton(withTitle: "OK"); al.addButton(withTitle: "Cancel"); al.window.initialFirstResponder = tf
@@ -411,7 +474,7 @@ final class Engine {
             st.setVar(v("name"), r, c)
         case "promptList":
             let title = v("title"), items = v("items").components(separatedBy: "\n").filter { !$0.isEmpty }
-            let r: String? = Sys.modal {
+            let r: String? = await Sys.modalAsync {
                 let al = NSAlert(); al.messageText = title.isEmpty ? "Choose" : title
                 let pop = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26), pullsDown: false); pop.addItems(withTitles: items)
                 al.accessoryView = pop; al.addButton(withTitle: "OK"); al.addButton(withTitle: "Cancel")
@@ -499,18 +562,24 @@ final class Engine {
             var args = ["run", v("name")]
             if !v("input").isEmpty {
                 let tmp = NSTemporaryDirectory() + "mm-in-\(UUID().uuidString).txt"
-                try? v("input").write(toFile: tmp, atomically: true, encoding: .utf8)
+                FileManager.default.createFile(atPath: tmp, contents: Data(v("input").utf8), attributes: [.posixPermissions: 0o600])
                 args += ["-i", tmp]
             }
+            defer { if let i = args.firstIndex(of: "-i") { try? FileManager.default.removeItem(atPath: args[i + 1]) } }
             let r = await Sys.run("/usr/bin/shortcuts", args)
             if r.2 != 0 { throw ActionError(r.1.trimmingCharacters(in: .whitespacesAndNewlines)) }
 
         // ---- scripting
         case "shell":
             let interp = raw("interp").isEmpty ? "/bin/zsh" : raw("interp")
-            try await finish(await Sys.run(interp, ["-c", v("script")]), a, c)
-        case "applescript": try await finish(await Sys.osa(v("script")), a, c)
-        case "jxa": try await finish(await Sys.osa(v("script"), js: true), a, c)
+            let (s, env) = Safe.expand(raw("script"), interp.contains("python") ? .python : .shell, c)
+            try await finish(await Sys.run(interp, ["-c", s], env: env), a, c)
+        case "applescript":
+            let (s, env) = Safe.expand(raw("script"), .applescript, c)
+            try await finish(await Sys.osa(s, env: env), a, c)
+        case "jxa":
+            let (s, env) = Safe.expand(raw("script"), .javascript, c)
+            try await finish(await Sys.osa(s, js: true, env: env), a, c)
         case "http":
             guard let url = URL(string: v("url")) else { throw ActionError("Invalid URL") }
             var req = URLRequest(url: url); req.httpMethod = raw("method").isEmpty ? "GET" : raw("method"); req.timeoutInterval = 60
@@ -523,6 +592,7 @@ final class Engine {
             if !body.isEmpty { req.httpBody = Data(body.utf8) }
             let (data, resp) = try await URLSession.shared.data(for: req)
             if let h = resp as? HTTPURLResponse { st.setVar("Local__HTTPStatus", String(h.statusCode), c) }
+            if let h = resp as? HTTPURLResponse, h.statusCode >= 400 { throw ActionError("HTTP \(h.statusCode) from \(url.host ?? "server")") }
             await deliver(String(decoding: data, as: UTF8.self), a, c)
 
         // ---- control flow
@@ -534,8 +604,8 @@ final class Engine {
                 n += 1; try await Task.sleep(nanoseconds: 1_000_000)
                 try Task.checkCancellation()
                 do { try await exec(a.kids, c) } catch Flow.brk { break } catch Flow.cont { continue }
-                
             }
+            if n >= 100_000 { throw ActionError("While loop stopped after 100000 passes") }
         case "repeatN":
             let n = ival("count")
             if n > 0 {
@@ -553,8 +623,7 @@ final class Engine {
                 let d = Sys.expand(src)
                 items = ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).sorted().map { d + "/" + $0 }
             case "Numbers in Range":
-                let p = src.split(whereSeparator: { "-… .".contains($0) }).compactMap { Int($0) }
-                if p.count >= 2, abs(p[1] - p[0]) <= 100_000 { items = (p[0] <= p[1] ? Array(p[0]...p[1]) : Array((p[1]...p[0]).reversed())).map(String.init) }
+                items = Engine.numberRange(src)
             case "Running Applications": items = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap { $0.localizedName }
             case "Clipboard History": items = st.clips.map { $0.text }
             default: items = src.components(separatedBy: .newlines)
@@ -576,11 +645,12 @@ final class Engine {
             if !ran, let d = def { try await exec(d.kids, c) }
         case "caseOf": break
         case "tryCatch":
-            do { try await exec(a.kids, c) }
+            do { try await exec(a.kids, c); c.failed = nil }
             catch let f as Flow { throw f }
             catch let e as CancellationError { throw e }
             catch {
                 let msg = (error as? ActionError)?.msg ?? error.localizedDescription
+                c.failed = nil
                 st.setVar(raw("errvar").isEmpty ? "Local__Error" : raw("errvar"), msg, c)
                 try await exec(a.elseKids, c)
             }
@@ -609,6 +679,8 @@ final class Engine {
             guard let m = st.find(v("name")) else { throw ActionError("Macro not found: \(v("name"))") }
             guard c.depth < 16 else { throw ActionError("Macros are nested too deeply") }
             let sub = Ctx(macro: m.name, trigger: c.trigger, depth: c.depth + 1)
+            guard m.enabled else { st.addLog(c.macro, "Skipped disabled macro “" + m.name + "”"); break }
+            guard await Cond.all(m.conds, any: m.anyCond, sub) else { break }
             do { try await exec(m.actions, sub) } catch Flow.cancel(_) {} catch Flow.brk {} catch Flow.cont {}
         case "enableMacro":
             let name = v("name")

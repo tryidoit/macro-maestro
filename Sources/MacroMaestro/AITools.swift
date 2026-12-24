@@ -3,57 +3,18 @@ import AppKit
 
 struct MMErr: Error { let m: String; init(_ m: String) { self.m = m } }
 
-enum KeyName {
-    static let alias: [String: String] = ["return": "↩", "enter": "↩", "tab": "⇥", "esc": "⎋", "escape": "⎋", "delete": "⌫", "backspace": "⌫", "fwddelete": "⌦", "forwarddelete": "⌦", "left": "←", "right": "→", "up": "↑", "down": "↓", "pageup": "⇞", "pagedown": "⇟", "space": "Space"]
-    static let words: [String: String] = ["↩": "return", "⇥": "tab", "⎋": "esc", "⌫": "delete", "⌦": "fwddelete", "←": "left", "→": "right", "↑": "up", "↓": "down", "⇞": "pageup", "⇟": "pagedown"]
-    static func code(_ s: String) -> Int? {
-        let t = (alias[s.lowercased()] ?? s).lowercased()
-        for (c, n) in Keys.names where n.lowercased() == t { return c }
-        return nil
-    }
-    /// "cmd+shift+k" (or raw "mods|code") -> internal key string
-    static func parse(_ s: String) -> String? {
-        if Keys.parse(s) != nil { return s }
-        var mods = 0
-        var key: String?
-        for raw in s.components(separatedBy: "+") {
-            let p = raw.trimmingCharacters(in: .whitespaces)
-            if p.isEmpty { continue }
-            switch p.lowercased() {
-            case "cmd", "command", "⌘": mods |= Keys.cmd
-            case "shift", "⇧": mods |= Keys.shift
-            case "opt", "option", "alt", "⌥": mods |= Keys.opt
-            case "ctrl", "control", "⌃": mods |= Keys.ctrl
-            default: key = p
-            }
-        }
-        guard let k = key, let c = code(k) else { return nil }
-        return Keys.make(mods, c)
-    }
-    static func friendly(_ s: String) -> String {
-        guard let mc = Keys.parse(s), let n = Keys.names[mc.1] else { return s }
-        var p: [String] = []
-        if mc.0 & Keys.ctrl != 0 { p.append("ctrl") }
-        if mc.0 & Keys.opt != 0 { p.append("opt") }
-        if mc.0 & Keys.shift != 0 { p.append("shift") }
-        if mc.0 & Keys.cmd != 0 { p.append("cmd") }
-        p.append(words[n] ?? n.lowercased())
-        return p.joined(separator: "+")
-    }
-}
-
 @MainActor
 enum MMTools {
     // MARK: entry
     static func call(_ tool: String, _ a: [String: Any]) async -> (Bool, String) {
-        guard UserDefaults.standard.bool(forKey: "aiEnabled") else {
+        guard AIAuth.shared.enabled else {
             return (false, "AI control is switched off. In Macro Maestro open Settings > AI Assistants and turn on the switch Let AI apps control Macro Maestro.")
         }
         do {
             switch tool {
             case "mm_guide": return (true, guide(sv(a["topic"])))
             case "mm_state": return (true, try state(a))
-            case "mm_save": return (true, saveMany(a))
+            case "mm_save": return (true, try saveMany(a))
             case "mm_do": return (true, try await doOp(a))
             default: return (false, "unknown tool \(tool)")
             }
@@ -127,7 +88,7 @@ enum MMTools {
             let raw = sv(v)
             switch f.kind {
             case .key:
-                if let pk = KeyName.parse(raw) { p[k] = pk } else { w.append("\(spec.type).\(k): cannot read key \(raw)"); p[k] = raw }
+                if let pk = spec.type == "keystroke" ? KeyName.parseSequence(raw) : KeyName.parse(raw) { p[k] = pk } else { w.append("\(spec.type).\(k): cannot read key \(raw)"); p[k] = raw }
             case .choice(let c):
                 if let m = c.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) { p[k] = m }
                 else { w.append("\(spec.type).\(k): \(raw) not one of \(c.joined(separator: "|"))"); p[k] = raw }
@@ -154,9 +115,9 @@ enum MMTools {
         var a = Action(type: t, p: params(o, spec, ["t", "do", "else", "if", "any", "off"], &w))
         a.enabled = !truthy(o["off"])
         a.anyCond = truthy(o["any"])
-        for c in o["if"] as? [[String: Any]] ?? [] { a.conds.append(try mkCond(c, &w)) }
-        for k in o["do"] as? [[String: Any]] ?? [] { a.kids.append(try mkAction(k, &w)) }
-        for k in o["else"] as? [[String: Any]] ?? [] { a.elseKids.append(try mkAction(k, &w)) }
+        for c in try list(o["if"], "if") ?? [] { a.conds.append(try mkCond(c, &w)) }
+        for k in try list(o["do"], "do") ?? [] { a.kids.append(try mkAction(k, &w)) }
+        for k in try list(o["else"], "else") ?? [] { a.elseKids.append(try mkAction(k, &w)) }
         if !a.kids.isEmpty && !spec.block { w.append("\(t) is not a block; its do:[...] children were kept but will be ignored") }
         return a
     }
@@ -207,7 +168,7 @@ enum MMTools {
     static func state(_ a: [String: Any]) throws -> String {
         let st = Store.shared
         let what = sv(a["what"]).isEmpty ? "overview" : sv(a["what"]).lowercased()
-        let n = Int(sv(a["n"])) ?? 20
+        let n = max(0, min(1000, Int(sv(a["n"])) ?? 20))
         switch what {
         case "overview":
             var o: [String] = []
@@ -236,7 +197,8 @@ enum MMTools {
             let l = st.log.suffix(n).map { "\(f.string(from: $0.date)) \($0.error ? "ERR " : "")\($0.macro): \($0.text)" }
             return l.isEmpty ? "(log empty)" : l.joined(separator: "\n")
         case "clips":
-            let l = st.clips.suffix(n).reversed().map { String($0.text.prefix(200)).replacingOccurrences(of: "\n", with: " ⏎ ") }
+            guard AIAuth.shared.clipsAllowed else { throw MMErr("Clipboard history is private. The user can allow it in Settings > AI Assistants.") }
+            let l = st.clips.prefix(n).map { String($0.text.prefix(200)).replacingOccurrences(of: "\n", with: " ⏎ ") }
             return l.isEmpty ? "(no clipboard history)" : l.joined(separator: "\n")
         case "status":
             let p = PermState.shared
@@ -248,18 +210,26 @@ enum MMTools {
     }
 
     // MARK: mm_save
-    static func saveMany(_ a: [String: Any]) -> String {
+    static func saveMany(_ a: [String: Any]) throws -> String {
         var list: [[String: Any]] = []
         if let m = a["macro"] as? [String: Any] { list = [m] }
         else if let ms = a["macros"] as? [[String: Any]] { list = ms }
         else if a["name"] != nil || a["id"] != nil { list = [a] }
-        if list.isEmpty { return "error: pass macro:{...} or macros:[...]" }
-        return list.map { o in
+        if list.isEmpty { throw MMErr("pass macro:{...} or macros:[...]") }
+        var failed = false
+        let out = list.map { o in
             var w: [String] = []
             do { return try save(o, &w) + (w.isEmpty ? "" : "\nwarnings:\n- " + w.joined(separator: "\n- ")) }
-            catch let e as MMErr { return "error (\(sv(o["name"]))): \(e.m)" }
-            catch { return "error: \(error)" }
+            catch let e as MMErr { failed = true; return "error (\(sv(o["name"]))): \(e.m)" }
+            catch { failed = true; return "error: \(error)" }
         }.joined(separator: "\n")
+        if failed { throw MMErr(out) }
+        return out
+    }
+    static func list(_ v: Any?, _ key: String) throws -> [[String: Any]]? {
+        guard let v else { return nil }
+        guard let l = v as? [[String: Any]] else { throw MMErr(key + " must be a list of objects") }
+        return l
     }
     static func save(_ o: [String: Any], _ w: inout [String]) throws -> String {
         let st = Store.shared
@@ -274,9 +244,9 @@ enum MMTools {
         if o["off"] != nil { m.enabled = !truthy(o["off"]) }
         if o["notes"] != nil { m.notes = sv(o["notes"]) }
         if o["any"] != nil { m.anyCond = truthy(o["any"]) }
-        if let on = o["on"] as? [[String: Any]] { m.triggers = try on.map { try mkTrigger($0, &w) } }
-        if let c = o["if"] as? [[String: Any]] { m.conds = try c.map { try mkCond($0, &w) } }
-        if let d = o["do"] as? [[String: Any]] { m.actions = try d.map { try mkAction($0, &w) } }
+        if let on = try list(o["on"], "on") { m.triggers = try on.map { try mkTrigger($0, &w) } }
+        if let c = try list(o["if"], "if") { m.conds = try c.map { try mkCond($0, &w) } }
+        if let d = try list(o["do"], "do") { m.actions = try d.map { try mkAction($0, &w) } }
         for t in m.triggers where t.type == "hotkey" {
             for g in st.groups { for x in g.macros where x.id != m.id && x.enabled {
                 for xt in x.triggers where xt.type == "hotkey" && xt.p["key"] == t.p["key"] && xt.p["event"] == t.p["event"] {
@@ -367,7 +337,7 @@ enum MMTools {
             let c = Ctx(macro: "AI", trigger: "AI")
             let last = st.log.last?.id
             var res = "ok"
-            do { try await Engine.shared.exec(acts, c) }
+            do { try await Engine.shared.runAdHoc(acts, c) }
             catch let e as ActionError { res = "error: \(e.msg)" }
             catch Flow.cancel(let m) { res = "cancelled\(m.map { ": " + $0 } ?? "")" }
             catch { res = "error: \(error.localizedDescription)" }

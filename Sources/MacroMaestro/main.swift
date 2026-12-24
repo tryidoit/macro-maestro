@@ -146,6 +146,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: main menu
     @objc func requestPerms() { Perms.requestAll() }
+    @objc func mmUndo() {
+        if let t = NSApp.keyWindow?.firstResponder as? NSTextView { t.undoManager?.undo() } else { Store.shared.undo() }
+    }
+    @objc func mmRedo() {
+        if let t = NSApp.keyWindow?.firstResponder as? NSTextView { t.undoManager?.redo() } else { Store.shared.redo() }
+    }
     func buildMenu() {
         let main = NSMenu()
         func sub(_ title: String, _ items: [NSMenuItem]) -> NSMenu {
@@ -186,8 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             it("Close Window", #selector(NSWindow.performClose(_:)), "w"),
         ])
         _ = sub("Edit", [
-            it("Undo", Selector(("undo:")), "z"),
-            it("Redo", Selector(("redo:")), "z", [.command, .shift]),
+            it("Undo", #selector(mmUndo), "z", own: true),
+            it("Redo", #selector(mmRedo), "z", [.command, .shift], own: true),
             sep(),
             it("Cut", #selector(NSText.cut(_:)), "x"),
             it("Copy", #selector(NSText.copy(_:)), "c"),
@@ -218,6 +224,15 @@ if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "--km-test" {
     KMImporter.selfTest(CommandLine.arguments[2])
     exit(0)
 }
+if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "--self-test" {
+    Task { @MainActor in await SelfTest.run() }
+    RunLoop.main.run()
+}
+// A polite kill still saves.
+signal(SIGTERM, SIG_IGN)
+let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+termSource.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+termSource.resume()
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     let delegate = AppDelegate()

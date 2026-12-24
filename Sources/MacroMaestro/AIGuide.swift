@@ -6,6 +6,7 @@ extension MMTools {
     FORMAT (JSON, unset fields use defaults):
      macro   {id?, name, group?, off?, notes?, on:[trigger], if:[cond], any?, do:[action]}
      trigger {t:type, field:value...}    cond {t:type, not?:true, field:value...}    action {t:type, field:value..., off?:true}
+     keystroke key may be a space-separated sequence ("cmd+a delete esc"); also pad0-pad9 pad. pad+ pad- pad* pad/ padenter padclear fwddelete plus. typeText codes:true reads {esc} {cmd+a} {down*3} {wait 200} and {{ for a brace. hotkey then:"k" makes a leader sequence.
      Block actions (marked [block]) hold children in do:[...]; else:[...] where marked; conditions in if:[...] (any:true = OR, default AND).
      Keys: key:"cmd+shift+k" (mods cmd shift opt ctrl; keys a-z 0-9 f1-f20 return tab space esc delete left right up down home end pageup pagedown; a key with no modifier is allowed). Booleans: true/false. Any text field accepts %tokens%.
      mm_save with id updates only the parts you send (e.g. just do:[...]). Without id it creates a macro; groups are created by name.

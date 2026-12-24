@@ -26,10 +26,12 @@ enum MMSock {
         if r != 0 { close(fd); return nil }
         return fd
     }
-    static func readLine(_ fd: Int32) -> Data? {
+    static func readLine(_ fd: Int32, limit: Int = 64 << 20, seconds: Double = 900) -> Data? {
         var acc = Data()
         var buf = [UInt8](repeating: 0, count: 65536)
+        let end = Date().addingTimeInterval(seconds)
         while true {
+            if acc.count > limit || Date() > end { return nil }
             if let i = acc.firstIndex(of: 10) { return Data(acc[acc.startIndex..<i]) }
             let n = read(fd, &buf, buf.count)
             if n <= 0 { return acc.isEmpty ? nil : acc }
@@ -80,13 +82,19 @@ final class MMServer: @unchecked Sendable {
         var uid: uid_t = 0
         var gid: gid_t = 0
         guard getpeereid(c, &uid, &gid) == 0, uid == getuid() else { return }
-        guard let line = MMSock.readLine(c), let o = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        guard let line = MMSock.readLine(c, limit: 4 << 20, seconds: 10), line.count <= 4 << 20, let o = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
         let tool = o["tool"] as? String ?? ""
         let args = o["args"] as? [String: Any] ?? [:]
+        let token = o["token"] as? String ?? ""
         let box = SBox()
         let sem = DispatchSemaphore(value: 0)
         Task { @MainActor in
-            let r = await MMTools.call(tool, args)
+            let r = AIAuth.shared.enabled && !AIAuth.shared.valid(token)
+                ? (false, "This client is not authorized. In Macro Maestro open Settings > AI Assistants, press Connect for this app, then restart the app.")
+                : await MMTools.call(tool, args)
             box.ok = r.0; box.v = r.1
             sem.signal()
         }
@@ -99,7 +107,7 @@ final class MMServer: @unchecked Sendable {
 /// Talks to the running app. Used by --mcp (stdio MCP server) and --call (plain command line).
 enum MMBridge {
     static func request(_ tool: String, _ args: [String: Any]) -> (Bool, String) {
-        let body = (try? JSONSerialization.data(withJSONObject: ["tool": tool, "args": args] as [String: Any])) ?? Data()
+        let body = (try? JSONSerialization.data(withJSONObject: ["tool": tool, "args": args, "token": ProcessInfo.processInfo.environment["MACROMAESTRO_TOKEN"] ?? ""] as [String: Any])) ?? Data()
         var fd = MMSock.connectTo(MMPaths.sock)
         if fd == nil {
             let p = Process()
@@ -144,7 +152,7 @@ enum MMBridge {
             switch method {
             case "initialize":
                 let pv = params["protocolVersion"] as? String ?? "2024-11-05"
-                let info: [String: Any] = ["name": "macro-maestro", "version": "1.2"]
+                let info: [String: Any] = ["name": "macromaestro", "version": "1.3"]
                 let caps: [String: Any] = ["tools": [String: Any]()]
                 result = ["protocolVersion": pv, "capabilities": caps, "serverInfo": info, "instructions": "Controls the Macro Maestro Mac app. Call mm_guide first (small), then mm_state, mm_save, mm_do."]
             case "tools/list":

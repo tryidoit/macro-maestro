@@ -31,7 +31,8 @@ extension Store {
         p.allowedContentTypes = [.json]
         guard p.runModal() == .OK, let u = p.url, let d = try? Data(contentsOf: u) else { return }
         if let e = try? JSONDecoder().decode(MMExport.self, from: d) {
-            for var g in e.groups {
+            guard let reviewed = review(e.groups) else { return }
+            for var g in reviewed {
                 g.id = UUID()
                 g.macros = g.macros.map { reid($0) }
                 groups.append(g)
@@ -148,7 +149,7 @@ struct MainView: View {
         List(selection: $ui.sel) {
             ForEach(st.groups) { g in
                 Section {
-                    ForEach(g.macros.filter(matches)) { m in
+                    ForEach(g.macros.filter(matches)) { (m: Macro) in
                         HStack {
                             Image(systemName: m.triggers.first.flatMap { Catalog.trigSpec[$0.type]?.icon } ?? "gearshape")
                                 .foregroundStyle(.secondary).frame(width: 16)
@@ -166,8 +167,12 @@ struct MainView: View {
                                 ForEach(st.groups) { t in Button(t.name) { st.move(m.id, toGroup: t.id) } }
                             }
                             Divider()
-                            Button("Delete…", role: .destructive) { if Sys.confirm("Delete “" + m.name + "”?", "This can’t be undone.") { if ui.sel == m.id { ui.sel = nil }; st.deleteMacro(m.id) } }
+                            Button("Delete…", role: .destructive) { if Sys.confirm("Delete “" + m.name + "”?", "Edit > Undo brings it back.") { if ui.sel == m.id { ui.sel = nil }; st.deleteMacro(m.id) } }
                         }
+                    }
+                    .onMove { from, to in
+                        guard query.isEmpty, let gi = st.groups.firstIndex(where: { $0.id == g.id }) else { return }
+                        st.groups[gi].macros.move(fromOffsets: from, toOffset: to)
                     }
                 } header: {
                     HStack {
@@ -176,6 +181,16 @@ struct MainView: View {
                         Spacer()
                         Button { ui.sel = st.addMacro(group: g.id); ui.pane = .macros } label: { Image(systemName: "plus") }.buttonStyle(.plain)
                         Button { editGroup = GID(id: g.id) } label: { Image(systemName: "gearshape") }.buttonStyle(.plain)
+                    }
+                    .contextMenu {
+                        Button("Move Group Up") { if let i = st.groups.firstIndex(where: { $0.id == g.id }), i > 0 { st.groups.swapAt(i, i - 1) } }
+                        Button("Move Group Down") { if let i = st.groups.firstIndex(where: { $0.id == g.id }), i + 1 < st.groups.count { st.groups.swapAt(i, i + 1) } }
+                    }
+                    .draggable(g.id.uuidString)
+                    .dropDestination(for: String.self) { ids, _ in
+                        guard let id = ids.first, let a = st.groups.firstIndex(where: { $0.id.uuidString == id }), let b = st.groups.firstIndex(where: { $0.id == g.id }), a != b else { return false }
+                        st.groups.move(fromOffsets: IndexSet(integer: a), toOffset: b > a ? b + 1 : b)
+                        return true
                     }
                 }
             }
@@ -334,6 +349,9 @@ struct GeneralSettings: View {
                     Button("Import from Keyboard Maestro…") { st.importKM() }
                     Button("Export All Macros…") { st.exportAll() }
                     Button("Show Data Folder") { NSWorkspace.shared.open(Store.dir) }
+                }
+                Menu("Restore a Backup") {
+                    ForEach(Store.backups(), id: \.self) { u in Button(u.deletingPathExtension().lastPathComponent) { st.restore(u) } }
                 }
             }
         }

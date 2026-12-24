@@ -22,8 +22,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MacroMaestro</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.2</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>1.3</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -32,9 +32,19 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 
-codesign --force --deep -s - -r='designated => identifier "com.tryidoit.macromaestro"' "$APP"
+# Sign with a stable certificate so permissions survive rebuilds and only this developer can match them.
+IDENTITY="${MM_SIGN_ID:-$(security find-identity -v -p codesigning | awk '/Developer ID Application|Apple Development|Macro Maestro/{print $2; exit}')}"
+if [ -z "$IDENTITY" ]; then echo "WARNING: no signing certificate; ad-hoc signing, permissions must be re-granted after each build"; IDENTITY=-; fi
+codesign --force --options runtime --entitlements entitlements.plist -s "$IDENTITY" "$APP"
+codesign --verify --strict "$APP"
 
-pkill -x MacroMaestro 2>/dev/null || true
+# Quit normally so it saves. --mcp servers are left alone.
+main_pid() { ps -axo pid=,args= | awk '/Macro Maestro\.app\/Contents\/MacOS\/MacroMaestro$/{print $1}'; }
+if [ -n "$(main_pid)" ]; then
+  osascript -e 'tell application id "com.tryidoit.macromaestro" to quit' || kill -TERM $(main_pid)
+  for _ in $(seq 40); do [ -z "$(main_pid)" ] && break; sleep 0.25; done
+  [ -z "$(main_pid)" ] || { echo "Macro Maestro did not quit; not installing"; exit 1; }
+fi
 rm -rf "/Applications/Macro Maestro.app/Contents" 2>/dev/null || true
 mkdir -p "/Applications/Macro Maestro.app"
 ditto "$APP" "/Applications/Macro Maestro.app"

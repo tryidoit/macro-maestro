@@ -15,7 +15,8 @@ enum Keys {
     static func make(_ mods: Int, _ code: Int) -> String { "\(mods)|\(code)" }
     static func parse(_ s: String) -> (Int, Int)? {
         let p = s.split(separator: "|")
-        guard p.count == 2, let m = Int(p[0]), let c = Int(p[1]) else { return nil }
+        // Out-of-range values would trap in CGKeyCode / UInt conversions.
+        guard p.count == 2, let m = Int(p[0]), let c = Int(p[1]), m >= 0, m <= 0xFFFFFF, c >= 0, c <= 127 else { return nil }
         return (m, c)
     }
     static func display(_ s: String) -> String {
@@ -53,8 +54,9 @@ final class ProcBox: @unchecked Sendable {
     private func stop(_ p: Process) {
         guard p.isRunning else { return }
         let k = Process()
-        k.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        k.arguments = ["-TERM", "-P", String(p.processIdentifier)]
+        // Collect the whole tree first: once a parent dies its children are re-parented.
+        k.executableURL = URL(fileURLWithPath: "/bin/sh")
+        k.arguments = ["-c", "t() { for c in $(/usr/bin/pgrep -P $1); do t $c; echo $c; done; }; kill -TERM $(t $1) $1 2>/dev/null", "sh", String(p.processIdentifier)]
         try? k.run(); k.waitUntilExit()
         p.terminate()
     }
@@ -63,6 +65,7 @@ final class ProcBox: @unchecked Sendable {
 @MainActor
 enum Sys {
     static let marker: Int64 = 0x4D4D4D4D
+    nonisolated static let markerValue: Int64 = 0x4D4D4D4D
     static var prevApp: NSRunningApplication?
     static var online = true
     static var big: NSPanel?
@@ -279,19 +282,21 @@ enum Sys {
             }
         }
     }
-    static func osa(_ script: String, js: Bool = false) async -> (String, String, Int32) {
-        await run("/usr/bin/osascript", (js ? ["-l", "JavaScript"] : []) + ["-e", script])
+    static func osa(_ script: String, js: Bool = false, env: [String: String] = [:]) async -> (String, String, Int32) {
+        await run("/usr/bin/osascript", (js ? ["-l", "JavaScript"] : []) + ["-e", script], env: env)
+    }
+    /// True if `name` is the app's display name, bundle ID or .app file name.
+    static func matches(_ a: NSRunningApplication, _ name: String) -> Bool {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        return [a.localizedName, a.bundleIdentifier, a.bundleURL?.deletingPathExtension().lastPathComponent]
+            .contains { $0?.caseInsensitiveCompare(n) == .orderedSame }
     }
 
     // MARK: apps
     static func running(_ name: String) -> NSRunningApplication? {
         let n = name.trimmingCharacters(in: .whitespaces)
         if n.isEmpty { return nil }
-        return NSWorkspace.shared.runningApplications.first {
-            $0.bundleIdentifier?.caseInsensitiveCompare(n) == .orderedSame
-            || $0.localizedName?.caseInsensitiveCompare(n) == .orderedSame
-            || $0.bundleURL?.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(n) == .orderedSame
-        }
+        return NSWorkspace.shared.runningApplications.first { matches($0, n) }
     }
     static func appURL(_ name: String) -> URL? {
         let n = expand(name.trimmingCharacters(in: .whitespaces))
